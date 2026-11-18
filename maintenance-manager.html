@@ -7227,8 +7227,9 @@
       rose: { bg: "rgba(234, 162, 189, .34)", fg: "#8b4861", border: "rgba(199, 102, 139, .26)" },
       sage: { bg: "rgba(168, 201, 156, .36)", fg: "#4d7044", border: "rgba(114, 166, 96, .26)" }
     };
-    const appVersion = "1.7.57";
+    const appVersion = "1.7.58";
     const versionHistory = [
+      { version: "1.7.58", date: "2026-11-18", title: "캘린더 날짜 선택 수정", changes: ["날짜를 누른 터치가 일정 상세창까지 전달되어 바로 닫히는 현상 수정"] },
       {
         version: "1.7.57",
         date: "2026-11-05",
@@ -13337,6 +13338,20 @@
           state.suppressCalendarClick = true;
           setTimeout(() => { state.suppressCalendarClick = false; }, 300);
           openDayScheduleDialog(range.start);
+          // A touch click can be retargeted to the new dialog, including its backdrop.
+          const guard = new AbortController();
+          const release = () => guard.abort();
+          const options = { capture: true, signal: guard.signal };
+          document.addEventListener("click", click => {
+            if (click.detail > 0) {
+              click.preventDefault();
+              click.stopImmediatePropagation();
+            }
+            release();
+          }, options);
+          document.addEventListener("pointerdown", release, options);
+          document.addEventListener("keydown", release, options);
+          dayScheduleDialog.addEventListener("close", release, { signal: guard.signal });
         }
         return;
       }
