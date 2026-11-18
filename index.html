@@ -7130,7 +7130,7 @@
     function scheduleEndDateTime(schedule) {
       const endTime = getScheduleEndTime(schedule);
       const end = new Date(`${schedule.endDate || schedule.date}T${endTime}:00`);
-      if (endTime <= schedule.startTime) end.setDate(end.getDate() + 1);
+      if ((!schedule.endDate || schedule.endDate === schedule.date) && endTime <= schedule.startTime) end.setDate(end.getDate() + 1);
       return end;
     }
     function googleScheduleDates(schedule) {
@@ -7227,8 +7227,9 @@
       rose: { bg: "rgba(234, 162, 189, .34)", fg: "#8b4861", border: "rgba(199, 102, 139, .26)" },
       sage: { bg: "rgba(168, 201, 156, .36)", fg: "#4d7044", border: "rgba(114, 166, 96, .26)" }
     };
-    const appVersion = "1.7.58";
+    const appVersion = "1.7.59";
     const versionHistory = [
+      { version: "1.7.59", date: "2026-11-18", title: "일정 저장 및 내보내기 수정", changes: ["일정 입력이 불완전하면 창을 유지하고 빠진 항목 안내", "종료일이 지정된 야간 일정의 구글 캘린더 및 ICS 종료일 보정"] },
       { version: "1.7.58", date: "2026-11-18", title: "캘린더 날짜 선택 수정", changes: ["날짜를 누른 터치가 일정 상세창까지 전달되어 바로 닫히는 현상 수정"] },
       {
         version: "1.7.57",
@@ -13913,7 +13914,11 @@
         return false;
       }
       const orgId = orgIdFromScheduleInput();
-      if (!scheduleDate.value || !scheduleEndDate.value) return false;
+      if (!scheduleDate.value || !scheduleEndDate.value) {
+        toast(!scheduleDate.value ? "시작일을 입력해주세요." : "종료일을 입력해주세요.");
+        (!scheduleDate.value ? scheduleDate : scheduleEndDate).focus();
+        return false;
+      }
       const lunarForm = scheduleLunarFormElements();
       const lunarEnabled = Boolean(lunarForm.enabled?.checked);
       const lunarLeap = Boolean(lunarForm.leap?.checked);
@@ -14293,7 +14298,7 @@
     function closeOnOutsideClick(dialog, onBeforeClose) {
       dialog.addEventListener("click", event => {
         if (!isDialogOutsideClick(dialog, event)) return;
-        onBeforeClose?.();
+        if (onBeforeClose?.() === false) return;
         dialog.close();
       });
     }
