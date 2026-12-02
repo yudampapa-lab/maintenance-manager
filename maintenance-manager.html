@@ -5840,6 +5840,8 @@
     state.settings.deletedTodoMemoIds = state.settings.deletedTodoMemoIds || [];
     state.settings.deletedWorkLogIds = state.settings.deletedWorkLogIds || [];
     restoreGoogleAccessToken();
+    const lunarSolarDateCache = new Map();
+    let fullLunarFormatter;
     normalizeOrgs();
     normalizeSchedules();
     migrateAndroidScheduleNotesForCloud();
@@ -6311,9 +6313,10 @@
     function mergeOrgLists(localOrgs = [], cloudOrgs = []) {
       const merged = new Map();
       const aliases = new Map();
+      const deleted = new Set(state.settings.deletedOrgKeys || []);
       const addOrg = org => {
-        if (isDeletedOrg(org)) return;
         const keys = orgMergeKeys(org);
+        if (keys.some(key => deleted.has(key))) return;
         const existingKey = keys.find(key => aliases.has(key) || merged.has(key));
         const primaryKey = existingKey ? (aliases.get(existingKey) || existingKey) : (keys[0] || orgMergeKey(org));
         const current = merged.get(primaryKey);
@@ -6417,8 +6420,13 @@
       setScheduleDeletionState(schedules, false);
     }
     function isDeletedSchedule(schedule = {}) {
-      const deletionState = normalizedScheduleDeletionState(state.settings.scheduleDeletionState);
-      return scheduleDeleteKeys(schedule).some(id => deletionState[id]?.deleted === true);
+      const deletionState = state.settings.scheduleDeletionState;
+      if (!deletionState || typeof deletionState !== "object" || Array.isArray(deletionState)) return false;
+      return scheduleDeleteKeys(schedule).some(id => {
+        if (!Object.hasOwn(deletionState, id)) return false;
+        const record = deletionState[id];
+        return Boolean(record && (typeof record === "object" ? record.deleted : record));
+      });
     }
     function normalizeSchedules() {
       state.schedules = (state.schedules || []).map(schedule => ({
@@ -6532,17 +6540,34 @@
     }
     function dedupeSchedules(schedules = []) {
       const deduped = [];
+      // A merge can change keys or collide with a second row. Preserve findIndex's
+      // earliest matching row across all three indexes, without stale aliases.
+      const indexes = [new Map(), new Map(), new Map()];
+      const keysOf = s => [s.id, s.googleEventId, scheduleContentKey(s)];
+      const indexRow = (keys, row, add) => keys.forEach((key, i) => {
+        if (!key && i !== 2) return;
+        const index = indexes[i];
+        if (add) {
+          if (!index.has(key)) index.set(key, new Set());
+          index.get(key).add(row);
+        } else {
+          const rows = index.get(key);
+          rows.delete(row);
+          if (!rows.size) index.delete(key);
+        }
+      });
       schedules.forEach(schedule => {
-        const existingIndex = deduped.findIndex(existing =>
-          (schedule.id && existing.id === schedule.id) ||
-          (schedule.googleEventId && existing.googleEventId === schedule.googleEventId) ||
-          scheduleContentKey(existing) === scheduleContentKey(schedule)
-        );
-        if (existingIndex < 0) {
+        const keys = keysOf(schedule);
+        let existingIndex = Infinity;
+        keys.forEach((key, i) => indexes[i].get(key)?.forEach(row => { if (row < existingIndex) existingIndex = row; }));
+        if (existingIndex === Infinity) {
+          indexRow(keys, deduped.length, true);
           deduped.push(schedule);
           return;
         }
+        indexRow(keysOf(deduped[existingIndex]), existingIndex, false);
         deduped[existingIndex] = betterSchedule(deduped[existingIndex], schedule);
+        indexRow(keysOf(deduped[existingIndex]), existingIndex, true);
       });
       return deduped
         .sort((a, b) => (a.date || "").localeCompare(b.date || "") || (a.startTime || "").localeCompare(b.startTime || "") || (a.title || "").localeCompare(b.title || ""))
@@ -6862,7 +6887,6 @@
       target.setDate(Math.min(day, lastDay));
       return localDateISO(target);
     }
-    const lunarSolarDateCache = new Map();
     function parseLunarDateISO(value = "") {
       const match = String(value || "").trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
       if (!match) return null;
@@ -6875,8 +6899,8 @@
     function lunarDateInfoFromSolar(iso = "") {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
       try {
-        const parts = new Intl.DateTimeFormat("ko-KR-u-ca-chinese", { year: "numeric", month: "long", day: "numeric" })
-          .formatToParts(new Date(`${iso}T00:00:00`));
+        fullLunarFormatter ||= new Intl.DateTimeFormat("ko-KR-u-ca-chinese", { year: "numeric", month: "long", day: "numeric" });
+        const parts = fullLunarFormatter.formatToParts(new Date(`${iso}T00:00:00`));
         const year = Number(parts.find(part => part.type === "relatedYear")?.value);
         const monthText = parts.find(part => part.type === "month")?.value || "";
         const month = Number(monthText.replace(/\D/g, ""));
@@ -7164,11 +7188,14 @@
     function isMaintenanceOrg(org = {}) {
       return Boolean(String(org.startDate || "").trim());
     }
+    let shortDayFormatter, fullDayFormatter;
     function formatDate(iso) {
-      return new Intl.DateTimeFormat("ko-KR", { month: "long", day: "numeric", weekday: "short" }).format(new Date(iso + "T00:00:00"));
+      shortDayFormatter ||= new Intl.DateTimeFormat("ko-KR", { month: "long", day: "numeric", weekday: "short" });
+      return shortDayFormatter.format(new Date(iso + "T00:00:00"));
     }
     function formatDateWithYear(iso) {
-      return new Intl.DateTimeFormat("ko-KR", { year: "numeric", month: "long", day: "numeric", weekday: "short" }).format(new Date(iso + "T00:00:00"));
+      fullDayFormatter ||= new Intl.DateTimeFormat("ko-KR", { year: "numeric", month: "long", day: "numeric", weekday: "short" });
+      return fullDayFormatter.format(new Date(iso + "T00:00:00"));
     }
     function formatDateTimeWithYear(iso) {
       if (!iso) return "";
@@ -7227,8 +7254,9 @@
       rose: { bg: "rgba(234, 162, 189, .34)", fg: "#8b4861", border: "rgba(199, 102, 139, .26)" },
       sage: { bg: "rgba(168, 201, 156, .36)", fg: "#4d7044", border: "rgba(114, 166, 96, .26)" }
     };
-    const appVersion = "1.7.59";
+    const appVersion = "1.7.60";
     const versionHistory = [
+      { version: "1.7.60", date: "2026-12-02", title: "앱 실행 및 달력 속도 개선", changes: ["일정 중복 확인과 삭제 이력 조회 최적화", "대시보드 최근 방문과 달력 일정미정 계산의 반복 작업 감소", "기관 검색과 음력 일정 처리 개선"] },
       { version: "1.7.59", date: "2026-11-18", title: "일정 저장 및 내보내기 수정", changes: ["일정 입력이 불완전하면 창을 유지하고 빠진 항목 안내", "종료일이 지정된 야간 일정의 구글 캘린더 및 ICS 종료일 보정"] },
       { version: "1.7.58", date: "2026-11-18", title: "캘린더 날짜 선택 수정", changes: ["날짜를 누른 터치가 일정 상세창까지 전달되어 바로 닫히는 현상 수정"] },
       {
@@ -9201,9 +9229,19 @@
     }
     function monthlyMaintenanceOrgs(range = monthRangeForCursor()) {
       const deduped = new Map();
+      const byId = new Map(state.orgs.map(org => [org.id, org]));
+      const scheduledIds = new Set(), scheduledPlaces = new Set(), titles = new Set();
+      for (const s of state.schedules) {
+        if (!["visit", "remote", "org"].includes(s.type) || !scheduleOverlapsMonth(s, range)) continue;
+        if (s.orgId) scheduledIds.add(s.orgId);
+        const linked = byId.get(s.orgId);
+        if (linked) scheduledPlaces.add(orgContentKey(linked));
+        titles.add(normalizeOrgKeyword(s.title || ""));
+      }
+      scheduledPlaces.delete(""); titles.delete("");
       state.orgs
         .filter(org => isOrgDueForMonth(org, range))
-        .filter(org => !hasOrgInspectionScheduleInMonth(org.id, range))
+        .filter(org => !scheduledIds.has(org.id) && !scheduledPlaces.has(orgContentKey(org)) && !titles.has(normalizeOrgKeyword(org.name || "")))
         .forEach(org => {
           const key = orgContentKey(org) || org.sourceId || org.id;
           const current = deduped.get(key);
@@ -9892,8 +9930,7 @@
       return dates;
     }
     function weeklyLineDateLabel(iso) {
-      const date = new Date(iso + "T00:00:00");
-      return new Intl.DateTimeFormat("ko-KR", { month: "long", day: "numeric", weekday: "short" }).format(date);
+      return formatDate(iso);
     }
     function weeklyGeneratedReport(startISO, endISO, fallbackTitle) {
       const schedules = schedulesInRange(startISO, endISO).filter(schedule => schedule.type !== "daily");
@@ -9998,8 +10035,15 @@
       if (showCompletion) {
         items.sort((a, b) => Number(Boolean(a.completed || a.completedAt)) - Number(Boolean(b.completed || b.completedAt)));
       }
-      wrap.innerHTML = items.length ? items.map(schedule => scheduleCard(schedule, { hideGoogleButton, showRecentVisit, showCompletion, showNote, allowNoteEdit })).join("") : '<div class="empty">등록된 할일이 없습니다.</div>';
-      wrap.querySelectorAll(".dashboard-schedule-note-editor").forEach(autoGrowDashboardNote);
+      const recentByDate = new Map();
+      wrap.innerHTML = items.length ? items.map(schedule => scheduleCard(schedule, { hideGoogleButton, showRecentVisit, showCompletion, showNote, allowNoteEdit, recentByDate })).join("") : '<div class="empty">등록된 할일이 없습니다.</div>';
+      const editors = [...wrap.querySelectorAll(".dashboard-schedule-note-editor")];
+      editors.forEach(el => { el.style.height = "28px"; });
+      const heights = editors.map(el => el.scrollHeight);
+      editors.forEach((el, i) => {
+        el.style.height = Math.min(140, Math.max(28, heights[i])) + "px";
+        el.style.overflowY = heights[i] > 140 ? "auto" : "hidden";
+      });
     }
     function dayScheduleItem(schedule) {
       const org = orgForSchedule(schedule);
@@ -10747,9 +10791,9 @@
       const solution = escapeHTML(o.solution || "제품 미기입");
       const closed = o.closedDay || extractClosedDayFromNote(o.note);
       const nameClass = isContractActive(o) ? "" : "expired-name";
-      const previousVisit = options.showRecentVisit
-        ? buildRecentVisitDateMap(schedule.date).get(o.id) || ""
-        : "";
+      const recentByDate = options.recentByDate || new Map();
+      if (options.showRecentVisit && !recentByDate.has(schedule.date)) recentByDate.set(schedule.date, buildRecentVisitDateMap(schedule.date));
+      const previousVisit = recentByDate.get(schedule.date)?.get(o.id) || "";
       const recentVisitMeta = options.showRecentVisit ? ` · 최근 방문 ${recentVisitText(previousVisit)}` : "";
       return `<article data-visit-schedule-id="${escapeAttr(schedule.id)}" class="visit-card schedule-accent${completedClass}${dashboardClass}" ${scheduleColorStyleAttr(schedule)}>
         <div class="visit-top">
@@ -11594,7 +11638,7 @@
       });
       const filtered = state.orgs
         .filter(o => state.orgListMode !== "maintenance" || isMaintenanceOrg(o))
-        .filter(o => looseOrgSearchMatch(orgSearchBlob(o), q))
+        .filter(o => !q || looseOrgSearchMatch(orgSearchBlob(o), q))
         .sort(orgSearchSort);
       const pageCount = Math.max(1, Math.ceil(filtered.length / orgPageSize));
       state.orgPage = Math.min(Math.max(Number(state.orgPage) || 1, 1), pageCount);
@@ -11743,14 +11787,12 @@
           return { schedule, startIndex, endIndex, row };
         });
     }
-    function scheduleSearchLabel(schedule) {
-      const org = orgForSchedule(schedule);
+    function scheduleSearchLabel(schedule, org = orgForSchedule(schedule)) {
       const date = scheduleDateLabel(schedule);
       const who = org ? org.name : scheduleTypeLabel(schedule);
       return `${schedule.title} · ${who} · ${date}`;
     }
-    function scheduleSearchText(schedule) {
-      const org = orgForSchedule(schedule);
+    function scheduleSearchText(schedule, org = orgForSchedule(schedule)) {
       return normalizeOrgKeyword([
         schedule.title,
         schedule.date,
@@ -11770,9 +11812,11 @@
     function matchingCalendarSchedules(value) {
       const keyword = normalizeOrgKeyword(value);
       if (!keyword) return [];
-      return [...state.schedules]
-        .sort((a, b) => `${a.date} ${a.startTime || ""}`.localeCompare(`${b.date} ${b.startTime || ""}`))
-        .filter(schedule => scheduleSearchText(schedule).includes(keyword) || normalizeOrgKeyword(scheduleSearchLabel(schedule)).includes(keyword));
+      const byId = new Map(state.orgs.map(org => [org.id, org]));
+      return state.schedules.filter(schedule => {
+        const org = byId.get(schedule.orgId) || null;
+        return scheduleSearchText(schedule, org).includes(keyword) || normalizeOrgKeyword(scheduleSearchLabel(schedule, org)).includes(keyword);
+      }).sort((a, b) => `${a.date} ${a.startTime || ""}`.localeCompare(`${b.date} ${b.startTime || ""}`));
     }
     const fixedHolidays = {
       "01-01": { label: "신정", substitute: false },
@@ -11821,7 +11865,11 @@
           addHolidayEntry(entries, iso, "추석", "sunday");
           addHolidayEntry(entries, addDaysISO(iso, 1), "", "sunday");
         }
-        cursor.setDate(cursor.getDate() + 1);
+        // Only lunar days 1, 8 and 15 can match. A lunar month has at least
+        // 29 days, so never skip the first day of the following month.
+        const day = Number(lunar.split("-")[1]);
+        const step = !day ? 1 : day < 8 ? 8 - day : day < 15 ? 15 - day : Math.max(1, 30 - day);
+        cursor.setDate(cursor.getDate() + step);
       }
       return entries;
     }
@@ -17898,8 +17946,12 @@
     });
     function syncNativeInstitutionSearch(visible) {
       const useNativeOrgSearch = typeof window.ReportMateAndroid?.setInstitutionSearchVisible === "function";
+      if (!useNativeOrgSearch) {
+        orgSearch.classList.remove("native-search-covered");
+        return;
+      }
       const searchShell = orgSearch.closest(".search");
-      const searchRect = searchShell?.getBoundingClientRect();
+      const searchRect = visible ? searchShell?.getBoundingClientRect() : null;
       const searchIsAligned = Boolean(
         searchRect
         && searchRect.bottom > 0
@@ -17908,7 +17960,6 @@
       );
       const showNativeSearch = Boolean(visible && searchIsAligned && !document.querySelector("dialog[open]"));
       orgSearch.classList.toggle("native-search-covered", useNativeOrgSearch && showNativeSearch);
-      if (!useNativeOrgSearch) return;
       try { window.ReportMateAndroid.setInstitutionSearchVisible(showNativeSearch, orgSearch.value); }
       catch (_) {}
     }
