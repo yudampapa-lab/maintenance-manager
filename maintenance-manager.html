@@ -5260,6 +5260,7 @@
           </button>
         </div>
         <p class="panel-sub" id="scheduleSub"></p>
+        <div id="scheduleLinkedCall" hidden></div>
         <div class="form-grid" style="margin-top:14px">
           <input type="hidden" id="scheduleId">
           <div class="field full"><label>제목</label><input id="scheduleName" placeholder="캘린더에 표시할 제목"></div>
@@ -7258,8 +7259,9 @@
       rose: { bg: "rgba(234, 162, 189, .34)", fg: "#8b4861", border: "rgba(199, 102, 139, .26)" },
       sage: { bg: "rgba(168, 201, 156, .36)", fg: "#4d7044", border: "rgba(114, 166, 96, .26)" }
     };
-    const appVersion = "1.7.61";
+    const appVersion = "1.7.62";
     const versionHistory = [
+      { version: "1.7.62", date: "2026-12-03", title: "일정에서 통화 내용 보기", changes: ["Android 1.5.63부터 통화에서 등록한 일정의 날짜 상세와 수정 화면에서 통화 요약·받아쓰기 열기", "통화 내용은 등록한 휴대폰에만 보관"] },
       { version: "1.7.61", date: "2026-12-03", title: "휴대폰 통화 요약", changes: ["Android 1.5.57: 허용한 통화 녹음 폴더에서 날짜별로 한국어 음성을 기기 안에서 인식", "핵심 대화를 보고 날짜와 제목만으로 후속 일정 등록"] },
       { version: "1.7.60", date: "2026-12-02", title: "앱 실행 및 달력 속도 개선", changes: ["일정 중복 확인과 삭제 이력 조회 최적화", "대시보드 최근 방문과 달력 일정미정 계산의 반복 작업 감소", "기관 검색과 음력 일정 처리 개선"] },
       { version: "1.7.59", date: "2026-11-18", title: "일정 저장 및 내보내기 수정", changes: ["일정 입력이 불완전하면 창을 유지하고 빠진 항목 안내", "종료일이 지정된 야간 일정의 구글 캘린더 및 ICS 종료일 보정"] },
@@ -10050,6 +10052,14 @@
         el.style.overflowY = heights[i] > 140 ? "auto" : "hidden";
       });
     }
+    function isLinkedCallId(id) {
+      return typeof id === "string" && /^call-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+    }
+    function linkedCallAction(id) {
+      if (!isLinkedCallId(id)) return "";
+      if (typeof window.ReportMateAndroid?.openLinkedCall !== "function") return '<p class="panel-sub">통화 내용은 등록한 휴대폰 앱에서 볼 수 있습니다.</p>';
+      return '<button type="button" class="secondary" onclick="window.ReportMateAndroid.openLinkedCall(\'' + id + '\')">통화 내용 보기</button>';
+    }
     function dayScheduleItem(schedule) {
       const org = orgForSchedule(schedule);
       const meta = org ? `${scheduleTypeLabel(schedule)} · ${org.name} · ${org.region}` : scheduleTypeLabel(schedule);
@@ -10064,6 +10074,7 @@
           <button class="icon secondary" title="일정 수정" onclick="openScheduleEditor('${schedule.id}')">${icon("edit")}</button>
           <button class="icon danger" title="일정 삭제" onclick="deleteSchedule('${schedule.id}')">${icon("trash")}</button>
           ${org ? `<button class="icon warn" title="Tmap" onclick="openTmap('${org.id}')">${icon("map")}</button>` : ""}
+          ${linkedCallAction(schedule.id)}
         </div>
       </article>`;
     }
@@ -10520,17 +10531,21 @@
       const account = state.loginSession?.email?.trim().toLowerCase();
       if (account) window.ReportMateAndroid?.openOfflineCalls(state.selectedCalendarDate, account);
     };
-    window.saveLocalCallFollowup = (account, date, title) => {
-      if (!account || account !== state.loginSession?.email?.trim().toLowerCase() || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+    function saveCallFollowup(account, date, title, linkedId) {
+      if (!account || account !== state.loginSession?.email?.trim().toLowerCase() || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return "rejected";
       title = String(title || "").trim().slice(0,120);
-      if (!title) return;
-      const now = new Date().toISOString(), item = {id:uid(), type:"personal", title, date, endDate:date, recurrence:"none", createdAt:now, updatedAt:now};
-      if (state.schedules.some(s => scheduleContentKey(s) === scheduleContentKey(item))) { toast("같은 일정이 이미 있습니다."); return; }
+      if (!title) return "rejected";
+      if (linkedId && state.schedules.some(s => s.id === linkedId)) return "saved";
+      const now = new Date().toISOString(), item = {id:linkedId || uid(), type:"personal", title, date, endDate:date, recurrence:"none", createdAt:now, updatedAt:now};
+      if (state.schedules.some(s => scheduleContentKey(s) === scheduleContentKey(item))) { toast("같은 일정이 이미 있습니다."); return "duplicate"; }
       markGoogleDirty(item); state.schedules.push(item);
-      try { save(); } catch { toast("기기에 일정을 저장하지 못했습니다. 저장 공간을 확인해주세요."); state.schedules = state.schedules.filter(s => s.id !== item.id); return; }
+      try { save(); } catch { toast("기기에 일정을 저장하지 못했습니다. 저장 공간을 확인해주세요."); state.schedules = state.schedules.filter(s => s.id !== item.id); return "failed"; }
       render(); if (dayScheduleDialog.open) renderDayScheduleDialog(state.selectedCalendarDate);
       scheduleGoogleAutoSync("schedule-save"); toast(date + "에 일정을 등록했습니다.");
-    };
+      return "saved";
+    }
+    window.saveLocalCallFollowup = (account, date, title) => saveCallFollowup(account,date,title,null);
+    window.saveLinkedLocalCallFollowup = (account,date,title,id) => isLinkedCallId(id) ? saveCallFollowup(account,date,title,id) : "rejected";
     function openDayScheduleDialog(date) {
       renderDayScheduleDialog(date);
       dayScheduleDialog.showModal();
@@ -13942,6 +13957,9 @@
       scheduleId.value = schedule.id || "";
       scheduleTitle.textContent = schedule.id ? "일정 수정" : "일정 등록";
       scheduleSub.textContent = schedule.date ? formatDate(schedule.date) : "";
+      const linkedCall = document.getElementById("scheduleLinkedCall");
+      linkedCall.innerHTML = linkedCallAction(schedule.id);
+      linkedCall.hidden = !linkedCall.innerHTML;
       scheduleType.value = schedule.type === "org" ? "visit" : (schedule.type || "personal");
       state.scheduleColorTouched = Boolean(schedule.id || schedule.color);
       scheduleRepeat.value = "none";
