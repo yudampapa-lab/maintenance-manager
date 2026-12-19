@@ -6475,8 +6475,12 @@
         createdAt: schedule.createdAt || new Date().toISOString(),
         updatedAt: schedule.updatedAt || ""
       })).filter(schedule => !isDeletedSchedule(schedule));
-      state.schedules = repairBrokenRecurringSchedules(dedupeSchedules(state.schedules));
-      state.schedules = dedupeSchedules(state.schedules);
+      const unique = dedupeSchedules(state.schedules);
+      // A merge can change keys. Recheck only if rows merged or a series was repaired.
+      const repaired = unique.some(s => s.recurrence && s.recurrence !== "none")
+        ? repairBrokenRecurringSchedules(unique) : unique;
+      state.schedules = unique.length !== state.schedules.length || repaired !== unique
+        ? dedupeSchedules(repaired) : unique;
     }
     function normalizedScheduleText(value = "") {
       return String(value).toLowerCase().replace(/\s+/g, "");
@@ -6825,6 +6829,14 @@
         device: navigator.userAgentData?.platform || navigator.platform || ""
       });
       normalizeAdminLogs();
+    }
+    // Calendar-only edits never change organizations, vehicle or work logs.
+    function saveCalendarEdit() {
+      normalizeSchedules();
+      localStorage.setItem("maint_schedules", JSON.stringify(state.schedules));
+      localStorage.setItem("maint_admin_logs", JSON.stringify(state.adminLogs));
+      localStorage.setItem("maint_settings", JSON.stringify(state.settings));
+      if (!state.cloudApplying) scheduleCloudSave("local-save");
     }
     function save(options = {}) {
       normalizeOrgs();
@@ -7259,8 +7271,9 @@
       rose: { bg: "rgba(234, 162, 189, .34)", fg: "#8b4861", border: "rgba(199, 102, 139, .26)" },
       sage: { bg: "rgba(168, 201, 156, .36)", fg: "#4d7044", border: "rgba(114, 166, 96, .26)" }
     };
-    const appVersion = "1.7.62";
+    const appVersion = "1.7.63";
     const versionHistory = [
+      { version: "1.7.63", date: "2026-12-19", title: "캘린더 속도와 동기화 개선", changes: ["일정 저장과 월 넘김 속도 개선", "Google 일정 동기화 중 다시 누른 요청과 새 삭제 내역 보존"] },
       { version: "1.7.62", date: "2026-12-03", title: "일정에서 통화 내용 보기", changes: ["Android 1.5.63부터 통화에서 등록한 일정의 날짜 상세와 수정 화면에서 통화 요약·받아쓰기 열기", "통화 내용은 등록한 휴대폰에만 보관"] },
       { version: "1.7.61", date: "2026-12-03", title: "휴대폰 통화 요약", changes: ["Android 1.5.57: 허용한 통화 녹음 폴더에서 날짜별로 한국어 음성을 기기 안에서 인식", "핵심 대화를 보고 날짜와 제목만으로 후속 일정 등록"] },
       { version: "1.7.60", date: "2026-12-02", title: "앱 실행 및 달력 속도 개선", changes: ["일정 중복 확인과 삭제 이력 조회 최적화", "대시보드 최근 방문과 달력 일정미정 계산의 반복 작업 감소", "기관 검색과 음력 일정 처리 개선"] },
@@ -10958,7 +10971,7 @@
       const schedule = setTodayScheduleNoteValue(id, value, { prepareSync: true });
       if (!schedule) return;
       applyDeferredCloudSnapshot();
-      save();
+      saveCalendarEdit();
       scheduleGoogleAutoSync("schedule-note");
       const cloudSaved = await persistSchedulesNow("schedule-note");
       if (cloudSaved === false) toast("비고는 기기에 저장했고 서버 동기화를 자동 재시도합니다.");
@@ -11801,11 +11814,13 @@
       return candidates
         .filter(schedule => scheduleOverlapsRange(schedule, weekStart, weekEnd))
         .sort((a, b) => {
-          const startCompare = Math.max(0, daysBetweenISO(weekStart, a.date)) - Math.max(0, daysBetweenISO(weekStart, b.date));
+          const startA = a.date < weekStart ? weekStart : a.date;
+          const startB = b.date < weekStart ? weekStart : b.date;
+          const startCompare = startA < startB ? -1 : startA > startB ? 1 : 0;
           if (startCompare) return startCompare;
-          const aEnd = Math.min(6, daysBetweenISO(weekStart, a.endDate || a.date));
-          const bEnd = Math.min(6, daysBetweenISO(weekStart, b.endDate || b.date));
-          if (aEnd !== bEnd) return bEnd - aEnd;
+          const aEnd = (a.endDate || a.date) > weekEnd ? weekEnd : (a.endDate || a.date);
+          const bEnd = (b.endDate || b.date) > weekEnd ? weekEnd : (b.endDate || b.date);
+          if (aEnd !== bEnd) return bEnd > aEnd ? 1 : -1;
           const timeCompare = (a.startTime || "99:99").localeCompare(b.startTime || "99:99");
           if (timeCompare) return timeCompare;
           return a.title.localeCompare(b.title, "ko");
@@ -12593,6 +12608,7 @@
       const visibleStartISO = localDateISO(start);
       const visibleEndISO = localDateISO(visibleEnd);
       const visibleSchedules = state.schedules.filter(schedule => scheduleOverlapsRange(schedule, visibleStartISO, visibleEndISO));
+      const orgById = new Map(state.orgs.map(org => [org.id, org]));
       const today = todayISO();
       for (let w = 0; w < weekCount; w++) {
         const weekDates = [];
@@ -12623,7 +12639,7 @@
         const segments = calendarWeekSegments(weekDates, visibleSchedules);
         const rowCount = Math.max(1, ...segments.map(segment => segment.row + 1));
         const bars = segments.map(({ schedule, startIndex, endIndex, row }) => {
-            const org = orgForSchedule(schedule);
+            const org = orgById.get(schedule.orgId);
             const expired = org && !isContractActive(org) ? "expired" : "";
             const multi = isMultiDaySchedule(schedule) ? "multi-day" : "";
             const outsideMonth = !String(schedule.date || "").startsWith(`${y}-${String(m + 1).padStart(2, "0")}-`) ? "outside-month" : "";
@@ -12718,9 +12734,9 @@
       const prepareNext = () => {
         cache.idleId = 0;
         if (generation !== cache.generation || currentViewName() !== "calendar") return;
-        if (state.calendarRange || state.calendarDrag || state.maintenanceOrgDrag || state.monthSwipeSettling) {
+        if (state.calendarRange || state.calendarDrag || state.maintenanceOrgDrag || state.monthSwipeSettling || document.hidden) {
           cache.idleType = "timeout";
-          cache.idleId = setTimeout(prepareNext, 120);
+          cache.idleId = setTimeout(prepareNext, document.hidden ? 1500 : 120);
           return;
         }
         const step = steps.shift();
@@ -12861,7 +12877,8 @@
       ], timing);
       animation.onfinish = () => finish(commit);
       animation.oncancel = () => finish(false);
-      range.swipeSettleTimer = setTimeout(() => finish(commit), 650);
+      // WebView can delay the animation event under load; don't leave both pages visible.
+      range.swipeSettleTimer = setTimeout(() => finish(commit), timing.duration + 50);
       return true;
     }
     function clearDropTarget() {
@@ -13226,7 +13243,7 @@
         schedule.endDate = addDaysISO(targetDate, duration);
         schedule.updatedAt = new Date().toISOString();
         markGoogleDirty(schedule);
-        save();
+        saveCalendarEdit();
         render();
         toast("일정을 " + formatDate(targetDate) + "로 이동했습니다.");
         scheduleGoogleAutoSync("date-change");
@@ -14105,7 +14122,7 @@
         forgetDeletedSchedules(copies);
         logAdminAction("일정", copies.length > 1 ? "반복 일정 등록" : "일정 등록", `${data.title} · ${formatDateWithYear(data.date)}${copies.length > 1 ? ` 외 ${copies.length - 1}건` : ""}`);
       }
-      save();
+      saveCalendarEdit();
       if (closeAfter) scheduleDialog.close();
       render();
       toast(existing ? "일정을 수정했습니다." : (data.recurrence && data.recurrence !== "none" ? `${scheduleRepeat.options[scheduleRepeat.selectedIndex]?.text || "반복"} 일정이 기준일부터 등록되었습니다.` : "일정을 등록했습니다."));
@@ -15408,7 +15425,7 @@
         }
         state.cloudPendingRetryCount = 0;
         state.settings.cloudLastSync = new Date().toISOString();
-        save({ skipCloud: true });
+        localStorage.setItem("maint_settings", JSON.stringify(state.settings));
         updateCloudStatus();
         if (!silent) toast("클라우드 업로드 완료");
         return true;
@@ -17235,17 +17252,20 @@
       const d = new Date(value);
       return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
     }
-    function inferOrgFromGoogleEvent(event) {
+    function inferOrgFromGoogleEvent(event, lookup) {
       const text = normalizeOrgKeyword([event.summary, event.location, event.description].filter(Boolean).join(" "));
       if (!text) return null;
+      if (lookup) return lookup.names.find(([name]) => name && text.includes(name))?.[1];
       return state.orgs
         .slice()
         .sort((a, b) => b.name.length - a.name.length)
         .find(org => text.includes(normalizeOrgKeyword(org.name)));
     }
-    function scheduleFromGoogleEvent(event) {
+    function scheduleFromGoogleEvent(event, lookup) {
       const privateProps = event.extendedProperties?.private || {};
-      const org = privateProps.maintenanceManagerOrgId ? state.orgs.find(item => item.id === privateProps.maintenanceManagerOrgId) : inferOrgFromGoogleEvent(event);
+      const org = privateProps.maintenanceManagerOrgId
+        ? (lookup ? lookup.ids.get(privateProps.maintenanceManagerOrgId) : state.orgs.find(item => item.id === privateProps.maintenanceManagerOrgId))
+        : inferOrgFromGoogleEvent(event, lookup);
       const privateType = ["visit", "remote", "team", "personal", "daily"].includes(privateProps.maintenanceManagerType) ? privateProps.maintenanceManagerType : "";
       const startRaw = event.start?.dateTime || event.start?.date;
       const endRaw = event.end?.dateTime || event.end?.date || startRaw;
@@ -17322,19 +17342,55 @@
       } while (pageToken);
       return events;
     }
-    function findLocalScheduleForGoogleEvent(event) {
-      const privateId = event.extendedProperties?.private?.maintenanceManagerId;
-      const fromGoogle = scheduleFromGoogleEvent(event);
-      const googleGeneratedId = event.id ? `google-${event.id}` : "";
-      const contentKey = scheduleContentKey(fromGoogle);
-      return state.schedules.find(schedule =>
-        (privateId && schedule.id === privateId) ||
-        (event.id && schedule.googleEventId === event.id) ||
-        (googleGeneratedId && schedule.id === googleGeneratedId) ||
-        (scheduleContentKey(schedule) === contentKey)
-      );
+    function scheduleIndex(rows) {
+      // Keep row order for content matches, but prefer stable IDs on Google imports.
+      const maps = [new Map(), new Map(), new Map()];
+      const keys = s => [s.id, s.googleEventId, scheduleContentKey(s)];
+      function index(s, i, add) {
+        keys(s).forEach((key, k) => {
+          if (!key) return;
+          const map = maps[k];
+          if (add) {
+            if (!map.has(key)) map.set(key, new Set());
+            map.get(key).add(i);
+          } else {
+            const hits = map.get(key);
+            if (hits && hits.delete(i) && !hits.size) map.delete(key);
+          }
+        });
+      }
+      function first(map, key) {
+        let best = Infinity;
+        if (key) map.get(key)?.forEach(i => { if (i < best) best = i; });
+        return best;
+      }
+      rows.forEach((row, i) => index(row, i, true));
+      return {
+        google(event, incoming) {
+          const direct = first(maps[0], event.extendedProperties?.private?.maintenanceManagerId);
+          if (direct !== Infinity) return direct;
+          const known = first(maps[1], event.id);
+          if (known !== Infinity) return known;
+          const generated = first(maps[0], event.id && "google-" + event.id);
+          if (generated !== Infinity || !incoming) return generated;
+          return first(maps[2], scheduleContentKey(incoming));
+        },
+        put(i, row) {
+          if (i === Infinity) i = rows.length;
+          if (rows[i]) index(rows[i], i, false);
+          rows[i] = row;
+          if (row) index(row, i, true);
+        }
+      };
     }
     function mergeGoogleEventsIntoLocal(events) {
+      const rows = state.schedules.slice();
+      const index = scheduleIndex(rows);
+      const lookup = {
+        ids: new Map(state.orgs.map(org => [org.id, org])),
+        names: state.orgs.slice().sort((a,b) => b.name.length - a.name.length).map(org => [normalizeOrgKeyword(org.name), org])
+      };
+      const restored = [];
       let imported = 0;
       let updated = 0;
       let removed = 0;
@@ -17342,21 +17398,23 @@
       const updatedItems = [];
       const removedItems = [];
       events.forEach(event => {
-        const local = findLocalScheduleForGoogleEvent(event);
+        const fromGoogle = event.status === "cancelled" ? null : scheduleFromGoogleEvent(event, lookup);
+        const i = index.google(event, fromGoogle);
+        const local = rows[i];
         if (event.status === "cancelled") {
           if (local) {
             removedItems.push(googleSyncItemLabel(local));
             rememberDeletedSchedules([local]);
-            state.schedules = state.schedules.filter(schedule => schedule.id !== local.id);
+            index.put(i, null);
             removed++;
           }
           return;
         }
-        const fromGoogle = scheduleFromGoogleEvent(event);
         if (isDeletedSchedule(fromGoogle) || (local && isDeletedSchedule(local))) return;
-        forgetDeletedSchedules([fromGoogle, local].filter(Boolean));
+        restored.push(fromGoogle);
+        if (local) restored.push(local);
         if (!local) {
-          state.schedules.push(fromGoogle);
+          index.put(i, fromGoogle);
           importedItems.push(googleSyncItemLabel(fromGoogle));
           imported++;
           return;
@@ -17367,16 +17425,16 @@
         const localChangedAfterLastSync = localChangedAt > lastGoogleSeenAt;
         const googleChangedAfterLastSync = googleChangedAt > lastGoogleSeenAt;
         if (googleChangedAfterLastSync && (!localChangedAfterLastSync || googleChangedAt >= localChangedAt)) {
-          Object.assign(local, fromGoogle, { id: local.id, createdAt: local.createdAt || fromGoogle.createdAt });
-          updatedItems.push(googleSyncItemLabel(local));
+          const merged = { ...local, ...fromGoogle, id: local.id, createdAt: local.createdAt || fromGoogle.createdAt };
+          index.put(i, merged);
+          updatedItems.push(googleSyncItemLabel(merged));
           updated++;
         } else {
-          local.googleEventId = event.id;
-          local.googleUpdated = event.updated || local.googleUpdated || "";
-          local.googleHtmlLink = event.htmlLink || local.googleHtmlLink || "";
+          index.put(i, { ...local, googleEventId: event.id, googleUpdated: event.updated || local.googleUpdated || "", googleHtmlLink: event.htmlLink || local.googleHtmlLink || "" });
         }
       });
-      state.schedules = repairBrokenRecurringSchedules(dedupeSchedules(state.schedules));
+      if (restored.length) forgetDeletedSchedules(restored.filter(s => !isDeletedSchedule(s)));
+      state.schedules = repairBrokenRecurringSchedules(dedupeSchedules(rows.filter(Boolean)));
       state.schedules = dedupeSchedules(state.schedules);
       return { imported, updated, removed, importedItems, updatedItems, removedItems };
     }
@@ -17468,8 +17526,9 @@
         items.push(detailMap.get(id) || `Google ID ${id}`);
         deleted++;
       }
-      state.settings.googleDeletedEventIds = [];
-      state.settings.googleDeletedEventDetails = [];
+      const processed = new Set(ids);
+      state.settings.googleDeletedEventIds = (state.settings.googleDeletedEventIds || []).filter(id => !processed.has(id));
+      state.settings.googleDeletedEventDetails = (state.settings.googleDeletedEventDetails || []).filter(item => !processed.has(item.id));
       state.schedules = repairBrokenRecurringSchedules(dedupeSchedules(state.schedules));
       state.schedules = dedupeSchedules(state.schedules);
       return { deleted, items };
@@ -17491,9 +17550,18 @@
     }
     async function syncGoogleCalendar({ silent = false, full = false, interactive = false } = {}) {
       if (state.googleSyncInProgress) {
-        state.googleSyncPending = true;
+        const pending = state.googleSyncPending;
+        if (pending) {
+          pending.full ||= full;
+          pending.interactive ||= interactive;
+          pending.silent &&= silent;
+          return pending.promise;
+        }
+        const request = { silent, full, interactive };
+        request.promise = new Promise((resolve, reject) => Object.assign(request, { resolve, reject }));
+        state.googleSyncPending = request;
         if (!silent) toast("동기화가 진행 중입니다. 잠시 뒤 다시 반영됩니다.");
-        return null;
+        return request.promise;
       }
       state.googleSyncInProgress = true;
       try {
@@ -17517,7 +17585,9 @@
       } finally {
         state.googleSyncInProgress = false;
         if (state.googleSyncPending) {
+          const pending = state.googleSyncPending;
           state.googleSyncPending = false;
+          syncGoogleCalendar(pending).then(pending.resolve, pending.reject);
         }
       }
     }
