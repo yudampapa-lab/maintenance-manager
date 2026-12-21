@@ -5922,7 +5922,7 @@
       const services = initFirebaseServices();
       const uid = services?.auth?.currentUser?.uid;
       if (!services || !uid) return null;
-      return services.db.collection("reportmateUsers").doc(uid).collection("state").doc("current");
+      return services.db.collection("reportmateUsers").doc(uid).collection("state").doc("core-v4");
     }
     function userTideKeyDoc() {
       const services = initFirebaseServices();
@@ -7271,8 +7271,9 @@
       rose: { bg: "rgba(234, 162, 189, .34)", fg: "#8b4861", border: "rgba(199, 102, 139, .26)" },
       sage: { bg: "rgba(168, 201, 156, .36)", fg: "#4d7044", border: "rgba(114, 166, 96, .26)" }
     };
-    const appVersion = "1.7.63";
+    const appVersion = "1.7.64";
     const versionHistory = [
+      { version: "1.7.64", date: "2026-12-21", title: "캘린더 기기 간 동기화 개선", changes: ["일정과 삭제·복원 이력을 Cloudflare에 건별로 저장", "휴대폰에만 남은 일정은 접속 시 자동으로 합치고 연결 복구 시 재시도"] },
       { version: "1.7.63", date: "2026-12-19", title: "캘린더 속도와 동기화 개선", changes: ["일정 저장과 월 넘김 속도 개선", "Google 일정 동기화 중 다시 누른 요청과 새 삭제 내역 보존"] },
       { version: "1.7.62", date: "2026-12-03", title: "일정에서 통화 내용 보기", changes: ["Android 1.5.63부터 통화에서 등록한 일정의 날짜 상세와 수정 화면에서 통화 요약·받아쓰기 열기", "통화 내용은 등록한 휴대폰에만 보관"] },
       { version: "1.7.61", date: "2026-12-03", title: "휴대폰 통화 요약", changes: ["Android 1.5.57: 허용한 통화 녹음 폴더에서 날짜별로 한국어 음성을 기기 안에서 인식", "핵심 대화를 보고 날짜와 제목만으로 후속 일정 등록"] },
@@ -15253,15 +15254,119 @@
         cloudSyncStatus.textContent = "로그인 후 Firestore 실시간 동기화가 시작됩니다.";
       } else {
         const last = state.settings.cloudLastSync ? new Date(state.settings.cloudLastSync).toLocaleString("ko-KR") : "아직 없음";
-        cloudSyncStatus.textContent = `Firestore 실시간 동기화 연결됨 · 마지막 동기화 ${last}`;
+        cloudSyncStatus.textContent = `Firestore 마지막 동기화 ${last} · ${calendarCloud.status || "Cloudflare 일정 동기화 준비 중"}`;
       }
     }
+    // Only schedule entries and their deletion markers live in D1. A missing row
+    // never implies deletion: offline phone-only edits must survive the first pull.
+    const calendarEndpoint = "https://reportmate-calendar.yudampapa.workers.dev/v1/calendar";
+    const calendarCloud = { owner: "", cursor: 0, versions: new Map(), job: null, queued: false, timer: 0, status: "" };
+    function calendarStamp(item) {
+      return Date.parse(item.updatedAt || item.googleUpdated || item.createdAt) || 0;
+    }
+    async function calendarRequest(user, since, batch) {
+      const token = await user.getIdToken();
+      const headers = { Authorization: "Bearer " + token };
+      if (batch) headers["Content-Type"] = "application/json";
+      const response = await fetch(calendarEndpoint + "?since=" + since, {
+        method: batch ? "POST" : "GET", headers, cache: "no-store", credentials: "omit",
+        body: batch ? JSON.stringify(batch) : undefined, signal: AbortSignal.timeout(20000)
+      });
+      if (!response.ok) throw Error("HTTP " + response.status);
+      const data = await response.json();
+      if (state.firebase?.auth?.currentUser?.uid !== user.uid || !canUseCloudSync()) throw Error("계정 변경");
+      return data;
+    }
+    async function exchangeCalendar(user) {
+      const sync = calendarCloud;
+      if (sync.owner !== user.uid) {
+        sync.owner = user.uid;
+        sync.cursor = 0;
+        sync.versions.clear();
+      }
+      const items = [], marks = Object.create(null), incoming = [];
+      let cursor = sync.cursor;
+      for (;;) {
+        const page = await calendarRequest(user, cursor);
+        if (!Array.isArray(page.rows) || !Number.isSafeInteger(page.cursor) || (page.more && page.cursor <= cursor)) throw Error("응답 오류");
+        for (const row of page.rows) {
+          const [kind,id,stamp,value] = row;
+          incoming.push(row);
+          if (sync.versions.get(kind+id) === stamp) continue;
+          if (kind === "d") marks[id] = value;
+          else if (kind === "s") items.push(value);
+        }
+        cursor = page.cursor;
+        if (!page.more) break;
+      }
+      if (isDashboardScheduleNoteEditing()) throw Error("비고 편집 중");
+      if (items.length || Object.keys(marks).length) {
+        state.settings.scheduleDeletionState = mergeScheduleDeletionStates(state.settings.scheduleDeletionState, marks);
+        syncLegacyScheduleDeletionArrays();
+        state.schedules = [...state.schedules, ...items];
+        normalizeSchedules();
+        localStorage.setItem("maint_schedules", JSON.stringify(state.schedules));
+        localStorage.setItem("maint_settings", JSON.stringify(state.settings));
+        render();
+        if (dayScheduleDialog.open && state.selectedCalendarDate) renderDayScheduleDialog(state.selectedCalendarDate);
+      }
+      for (const [k,id,t] of incoming) sync.versions.set(k+id,t);
+      sync.cursor = cursor;
+      const pending = [];
+      for (const [id,value] of Object.entries(state.settings.scheduleDeletionState || {})) {
+        if (value.at > (sync.versions.get("d"+id) ?? -1)) pending.push(["d", id, value.at, value]);
+      }
+      for (const item of state.schedules) {
+        const stamp = calendarStamp(item);
+        if (stamp > (sync.versions.get("s"+item.id) ?? -1) && !isDeletedSchedule(item)) {
+          pending.push(["s",item.id,stamp,item]);
+        }
+      }
+      for (let i=0; i<pending.length; i+=30) {
+        const batch = pending.slice(i,i+30);
+        await calendarRequest(user,0,batch);
+        for (const [k,id,t] of batch) sync.versions.set(k+id,t);
+      }
+    }
+    function queueCalendarCloud(delay = 120) {
+      if (!canUseCloudSync()) return;
+      clearTimeout(calendarCloud.timer);
+      calendarCloud.timer = setTimeout(syncCalendarCloud,delay);
+    }
+    function syncCalendarCloud() {
+      if (!canUseCloudSync()) return Promise.resolve(false);
+      const sync = calendarCloud;
+      if (sync.job) { sync.queued = true; return sync.job; }
+      clearTimeout(sync.timer);
+      const user = state.firebase.auth.currentUser;
+      sync.job = (async () => {
+        try {
+          do {
+            sync.queued = false;
+            await exchangeCalendar(user);
+          } while (sync.queued);
+          sync.status = "Cloudflare 일정 동기화 완료 · " + new Date().toLocaleTimeString("ko-KR");
+          return true;
+        } catch (error) {
+          sync.status = "Cloudflare 일정 동기화 대기 · " + error.message;
+          return false;
+        } finally {
+          sync.job = null;
+          updateCloudStatus();
+          if (!document.hidden && canUseCloudSync()) queueCalendarCloud(15000);
+        }
+      })();
+      return sync.job;
+    }
+    window.addEventListener("online", () => queueCalendarCloud(0));
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) queueCalendarCloud(0);
+    });
     function cloudSnapshotPayload() {
       const uploadableOrgs = (state.orgs || []).filter(shouldUploadOrgToCloud);
       syncActiveWorkoutIntervals();
       return {
         orgs: uploadableOrgs,
-        schedules: state.schedules,
         workLogs: state.workLogs || [],
         todoMemos: state.todoMemos || [],
         memos: state.memos,
@@ -15271,9 +15376,6 @@
         vehicle: state.vehicle || { records: [] },
         adminLogs: state.adminLogs || [],
         googleDeletedEventIds: [...new Set(state.settings.googleDeletedEventIds || [])],
-        deletedScheduleIds: [...new Set(state.settings.deletedScheduleIds || [])],
-        restoredScheduleIds: [...new Set(state.settings.restoredScheduleIds || [])],
-        scheduleDeletionState: normalizedScheduleDeletionState(state.settings.scheduleDeletionState),
         deletedOrgKeys: [...new Set(state.settings.deletedOrgKeys || [])],
         deletedTodoMemoIds: [...new Set(state.settings.deletedTodoMemoIds || [])],
         deletedWorkLogIds: [...new Set(state.settings.deletedWorkLogIds || [])],
@@ -15288,7 +15390,7 @@
         workoutIntervals: normalizeWorkoutIntervals(state.settings.workoutIntervals),
         updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
         updatedBy: state.firebase?.auth?.currentUser?.email || allowedLoginEmail,
-        schemaVersion: 3
+        schemaVersion: 4
       };
     }
     function applyCloudSnapshot(data) {
@@ -15389,11 +15491,13 @@
       if (saved === false) scheduleCloudSave(`${reason}-retry`, 1200);
       return saved;
     }
-    function persistScheduleDeletionNow() {
-      return persistCloudStateNow("schedule-delete");
+    async function persistScheduleDeletionNow() {
+      const [calendar,core] = await Promise.all([syncCalendarCloud(),persistCloudStateNow("schedule-delete")]);
+      return calendar && core !== false;
     }
-    function persistSchedulesNow(reason = "schedule-update") {
-      return persistCloudStateNow(reason);
+    async function persistSchedulesNow(reason = "schedule-update") {
+      const [calendar,core] = await Promise.all([syncCalendarCloud(),persistCloudStateNow(reason)]);
+      return calendar && core !== false;
     }
     function flushPendingCloudUpload() {
       if (!state.cloudUploadPending || state.cloudSyncInProgress) return;
@@ -15479,6 +15583,7 @@
     }
     function scheduleCloudSave(reason = "change", delay = 900) {
       if (!canUseCloudSync()) return;
+      queueCalendarCloud();
       if (state.cloudSaveTimer) clearTimeout(state.cloudSaveTimer);
       state.cloudSaveTimer = setTimeout(() => {
         state.cloudSaveTimer = null;
@@ -15493,6 +15598,7 @@
       else setTimeout(run, 1500);
     }
     function startCloudAutoSync({ immediate = false } = {}) {
+      queueCalendarCloud(0);
       if (state.cloudReconnectTimer) {
         clearTimeout(state.cloudReconnectTimer);
         state.cloudReconnectTimer = null;
@@ -15529,6 +15635,7 @@
           return;
         }
         applyCloudSnapshot(snapshot.data());
+        if (serverConfirmed) queueCalendarCloud(100);
         if (serverConfirmed && state.settings.cloudPendingScheduleSyncToken) {
           scheduleCloudSave("pending-schedule-snapshot", 0);
         }
