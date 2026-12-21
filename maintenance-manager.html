@@ -4971,7 +4971,7 @@
               <button class="secondary" id="openVersionHistoryBtn" type="button">버전 확인</button>
               <button class="secondary" id="logoutBtn" type="button">로그아웃</button>
             </div>
-            <p class="panel-sub" id="cloudSyncStatus" style="margin-top:10px">Firebase 설정이 연결되면 모바일과 PC 데이터가 자동으로 동기화됩니다.</p>
+            <p class="panel-sub" id="cloudSyncStatus" style="margin-top:10px">Cloudflare 동기화 준비 중</p>
           </div>
         </section>
       </section>
@@ -5918,56 +5918,72 @@
       state.firebaseReady = true;
       return state.firebase;
     }
+    let coreRev = 0, coreBase = null;
+    function snapshotOf(res) {
+      if (!res.data) return null;
+      coreRev=res.rev;
+      coreBase=res.data;
+      const data=structuredClone(res.data);
+      data.updatedAt={seconds:res.rev,nanoseconds:0};
+      return { exists:true, data:()=>data, metadata:{fromCache:false,hasPendingWrites:false} };
+    }
+    async function readCore(force=false) {
+      const user=activeCloudUser();
+      const result=await cloudRequest("core?rev="+(force?0:coreRev));
+      if (user!==activeCloudUser() || result.rev<coreRev) return null;
+      return snapshotOf(result);
+    }
     function userStateDoc() {
-      const services = initFirebaseServices();
-      const uid = services?.auth?.currentUser?.uid;
-      if (!services || !uid) return null;
-      return services.db.collection("reportmateUsers").doc(uid).collection("state").doc("core-v4");
-    }
-    function userTideKeyDoc() {
-      const services = initFirebaseServices();
-      const uid = services?.auth?.currentUser?.uid;
-      if (!services || !uid) return null;
-      return services.db.collection("reportmateUsers").doc(uid).collection("private").doc("tideApi");
-    }
-    function waitForFirebaseAuthUser(timeoutMs = 5000) {
-      const services = initFirebaseServices();
-      if (!services?.auth) return Promise.resolve(null);
-      if (services.auth.currentUser) return Promise.resolve(services.auth.currentUser);
-      return new Promise(resolve => {
-        let done = false;
-        const finish = user => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          try { unsubscribe(); } catch {}
-          resolve(user || services.auth.currentUser || null);
-        };
-        const unsubscribe = services.auth.onAuthStateChanged(user => finish(user));
-        const timer = setTimeout(() => finish(null), timeoutMs);
-      });
-    }
-    async function ensureFirebaseUser({ promptLogin = false, pendingAction = "" } = {}) {
-      const services = initFirebaseServices();
-      if (!services?.auth) return null;
-      let user = services.auth.currentUser || await waitForFirebaseAuthUser();
-      if (!user && promptLogin && location.protocol !== "file:") {
-        const result = await signInWithFirebaseGoogle({ pendingAction });
-        if (result?.redirecting) return null;
-        user = services.auth.currentUser || await waitForFirebaseAuthUser();
-      }
-      return user;
-    }
-    function forceFirebaseLogin(message = "Firebase Google login is required.") {
-      if (location.protocol === "file:") {
-        showInfo("서버 구글 연동", "로컬 파일 미리보기에서는 서버 구글 연동을 사용할 수 없습니다. GitHub Pages 주소에서 로그인 후 다시 눌러주세요.");
-        return;
-      }
-      localStorage.removeItem(loginSessionKey);
-      lockApp(message);
-    }
-    function loginClientId() {
-      return state?.settings?.googleClientId || defaultGoogleClientId;
+      return {
+        async get() {
+          const result=await readCore(true);
+          if (!result) throw Error("새 데이터 수신 중");
+          return result;
+        },
+        async set(payload) {
+          if (!coreBase) throw Error("첫 동기화를 기다리고 있습니다.");
+          const data=Object.fromEntries(Object.entries(payload).filter(([k,v])=> k!=="updatedAt" &&
+            v!==undefined && JSON.stringify(coreBase[k])!==JSON.stringify(v)));
+          if(!Object.keys(data).length)return;
+          data.updatedAt=new Date().toISOString();
+          const rev=coreRev;
+          try{
+            const result=await cloudRequest("core",{rev,data});
+            if(coreRev===rev){coreRev=result.rev;coreBase={...coreBase,...structuredClone(data)}}
+          }catch(error){
+            if(error.status===409){
+              const previous=coreBase;
+              const fresh=await readCore(true);
+              if(fresh){
+                const remote=fresh.data();
+                for(const k of Object.keys(data)){
+                  if(k!=="updatedAt" && JSON.stringify(previous[k])===JSON.stringify(remote[k]))delete remote[k];
+                }
+                applyCloudSnapshot(remote);
+                scheduleCloudSave("rebase",350);
+              }
+            }
+            throw error;
+          }
+        },
+        onSnapshot(_options,onData,onError) {
+          let stopped=false,timer;
+          const poll=async()=>{
+            if(stopped)return;
+            try{
+              if(!document.hidden && !state.cloudSyncInProgress && !state.cloudSaveTimer && canUseCloudSync()) {
+                const snap=await readCore();
+                if(!stopped && snap)onData(snap);
+              }
+            }catch(error){
+              state.cloudApplying=false;
+              if(!stopped)updateCloudStatus("Cloudflare 연결 재시도 중 · "+error.message);
+            }finally{if(!stopped)timer=setTimeout(poll,15000)}
+          };
+          timer=setTimeout(poll,0);
+          return ()=>{stopped=true;clearTimeout(timer)};
+        }
+      };
     }
     function setLoginMessage(message = "") {
       if (window.loginMessage) loginMessage.textContent = message;
@@ -6020,182 +6036,88 @@
       localStorage.setItem(loginSessionKey, JSON.stringify(session));
       unlockApp(session);
     }
-    function firebaseGoogleProvider() {
-      const provider = new firebase.auth.GoogleAuthProvider();
-      provider.setCustomParameters({ login_hint: allowedLoginEmail });
-      return provider;
+    const cloudOrigin = "https://reportmate-calendar.yudampapa.workers.dev/v2/";
+    const cloudSessionKey = "reportmate_cloud_session_2";
+    function activeCloudUser() { return state.cloudUser; }
+    async function cloudRequest(route, body, token = activeCloudUser()?.token) {
+      if (!token && route !== "login") throw Error("로그인이 필요합니다.");
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = "Bearer " + token;
+      const response = await fetch(cloudOrigin + route, {method:body ? "POST" : "GET", headers,
+        body:body ? JSON.stringify(body) : undefined, cache:"no-store",credentials:"omit",signal:AbortSignal.timeout(25000)});
+      if (!response.ok) {
+        if (response.status === 401 && token && token === activeCloudUser()?.token) clearCloudLogin("다시 로그인해주세요.");
+        const error = Error(response.status === 409 ? "다른 기기의 변경 사항을 확인 중입니다." : "Cloudflare HTTP " + response.status);
+        error.status = response.status;
+        throw error;
+      }
+      return response.status === 204 ? {} : response.json();
     }
-    function prefersRedirectAuth() {
-      return false;
+    function clearCloudLogin(message="") {
+      state.cloudUnsubscribe?.();
+      state.cloudUnsubscribe = null;
+      state.cloudUser = null;
+      coreBase=null;coreRev=0;state.lastAppliedCloudSnapshotVersion="";
+      calendarCloud.versions.clear();calendarCloud.cursor=0;
+      state.cloudPhotos=[];state.cloudPhotosLoadedAt=0;
+      clearTimeout(calendarCloud.timer);
+      clearTimeout(state.cloudSaveTimer);
+      localStorage.removeItem(loginSessionKey);
+      localStorage.removeItem(cloudSessionKey);
+      lockApp(message);
     }
-    function handleFirebaseUser(user) {
-      if (String(user?.email || "").toLowerCase() !== allowedLoginEmail) return false;
-      storeLoginSession({ email: user.email, name: user.displayName, picture: user.photoURL });
-      return true;
+    function enterCloud(info) {
+      if (info.email!==allowedLoginEmail || !info.session || info.expires <= Date.now()) return lockApp("계정을 확인해주세요.");
+      state.cloudUser = {uid:info.email,email:info.email,token:info.session,getIdToken:async()=>info.session};
+      localStorage.setItem(cloudSessionKey,JSON.stringify(info));
+      storeLoginSession(info);
     }
-    async function completePendingFirebaseAction() {
-      const action = localStorage.getItem(firebasePendingActionKey);
-      if (!action) return;
-      localStorage.removeItem(firebasePendingActionKey);
-    }
-    function handleLoginCredential(response) {
+    async function loginWithGoogleToken(credential) {
       try {
-        const profile = parseJwtPayload(response.credential || "");
-        if (profile.aud !== loginClientId()) {
-          setLoginMessage("로그인 Client ID가 현재 앱 설정과 맞지 않습니다.");
-          return;
-        }
-        if (String(profile.email || "").toLowerCase() !== allowedLoginEmail) {
-          localStorage.removeItem(loginSessionKey);
-          setLoginMessage(`${profile.email || "이 계정"}은 허용된 계정이 아닙니다.`);
-          return;
-        }
-        storeLoginSession(profile);
-      } catch (error) {
-        console.warn(error);
-        setLoginMessage("Google 로그인 정보를 확인하지 못했습니다. 다시 시도해주세요.");
+        setLoginMessage("Google 계정 확인 중…");
+        const info = await cloudRequest("login",{credential},null);
+        enterCloud(info);
+      } catch(e) {
+        setLoginMessage(e.status===403 ? "허용된 Google 계정이 아닙니다." : "로그인에 실패했습니다. 다시 시도해주세요. " + e.message);
       }
     }
-    async function completeAndroidFirebaseGoogleLogin(idToken) {
-      const services = initFirebaseServices();
-      if (!services || !idToken) {
-        setLoginMessage("Android Google 로그인 정보를 Firebase에 연결하지 못했습니다.");
-        return;
-      }
-      try {
-        await services.auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
-        const credential = firebase.auth.GoogleAuthProvider.credential(idToken);
-        const result = await services.auth.signInWithCredential(credential);
-        const user = result.user;
-        if (!handleFirebaseUser(user)) {
-          await services.auth.signOut();
-          localStorage.removeItem(loginSessionKey);
-          localStorage.removeItem(firebasePendingActionKey);
-          setLoginMessage(`${user?.email || "이 계정"}은 허용된 계정이 아닙니다.`);
-          return;
-        }
-        await completePendingFirebaseAction();
-      } catch (error) {
-        console.warn(error);
-        localStorage.removeItem(firebasePendingActionKey);
-        setLoginMessage("Android Google 로그인을 Firebase에 연결하지 못했습니다.\n" + (error.message || ""));
-      }
-    }
-    function failAndroidFirebaseGoogleLogin(message) {
-      setLoginMessage(message || "Google 로그인이 취소되었거나 완료되지 않았습니다.");
-    }
-    window.completeAndroidFirebaseGoogleLogin = completeAndroidFirebaseGoogleLogin;
-    window.failAndroidFirebaseGoogleLogin = failAndroidFirebaseGoogleLogin;
-    async function signInWithFirebaseGoogle(options = {}) {
-      const services = initFirebaseServices();
-      if (!services) {
-        setLoginMessage("Firebase 설정이 필요합니다. outputs/firebase-config.js 파일에 Firebase 웹 앱 설정을 입력해주세요.");
-        return;
-      }
-      if (window.ReportMateAndroid?.signInWithGoogle) {
-        if (options.pendingAction) localStorage.setItem(firebasePendingActionKey, options.pendingAction);
-        setLoginMessage("Android Google 계정 선택 화면을 여는 중입니다.");
-        window.ReportMateAndroid.signInWithGoogle();
-        return;
-      }
-      try {
-        await services.auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
-        const provider = firebaseGoogleProvider();
-        if (options.pendingAction) localStorage.setItem(firebasePendingActionKey, options.pendingAction);
-        setLoginMessage("Google 로그인 창을 여는 중입니다.");
-        const result = await services.auth.signInWithPopup(provider);
-        const user = result.user;
-        if (!handleFirebaseUser(user)) {
-          await services.auth.signOut();
-          localStorage.removeItem(loginSessionKey);
-          localStorage.removeItem(firebasePendingActionKey);
-          setLoginMessage(`${user?.email || "이 계정"}은 허용된 계정이 아닙니다.`);
-          return;
-        }
-        await completePendingFirebaseAction();
-      } catch (error) {
-        console.warn(error);
-        const code = String(error?.code || "");
-        if (code.includes("popup") || code.includes("cancelled") || code.includes("unsupported")) {
-          setLoginMessage("Google 로그인 창이 차단되었거나 닫혔습니다. 브라우저 팝업을 허용한 뒤 다시 눌러주세요.");
-          return;
-        }
-        localStorage.removeItem(firebasePendingActionKey);
-        setLoginMessage("Firebase Google 로그인을 완료하지 못했습니다.\n" + (error.message || ""));
-      }
-    }
-    function waitForGoogleIdentity(tries = 0) {
-      if (window.google?.accounts?.id) return Promise.resolve(true);
-      if (tries > 60) return Promise.resolve(false);
-      return new Promise(resolve => setTimeout(() => resolve(waitForGoogleIdentity(tries + 1)), 100));
-    }
+    // Older Android builds call these same bridge names with the original Google token.
+    window.completeAndroidFirebaseGoogleLogin = loginWithGoogleToken;
+    window.failAndroidFirebaseGoogleLogin = message=>setLoginMessage(message||"Google 로그인이 취소됐습니다.");
     async function initLoginGate() {
       if (!document.body.classList.contains("auth-locked")) return;
-      if (location.protocol === "file:") {
-        setLoginMessage("로컬 미리보기에서는 로그인을 건너뜁니다. 서버 연동은 GitHub Pages에서 확인해주세요.");
-        return;
-      }
-      const target = document.getElementById("loginGoogleButton");
+      const target=document.getElementById("loginGoogleButton");
       if (!target) return;
-      if (!firebaseConfigured()) {
-        target.innerHTML = "";
-        setLoginMessage("Firebase 설정 파일을 불러오지 못했습니다. outputs/firebase-config.js 업로드 상태를 확인해주세요.");
+      target.replaceChildren();
+      if (window.ReportMateAndroid?.signInWithGoogle) {
+        const button=document.createElement("button");
+        button.className="secondary";
+        button.type="button";
+        button.textContent="Google로 로그인";
+        button.onclick=()=>window.ReportMateAndroid.signInWithGoogle();
+        target.append(button);
         return;
       }
-      if (!window.firebase) {
-        target.innerHTML = "";
-        setLoginMessage("Firebase 로그인 스크립트를 불러오지 못했습니다. 네트워크를 확인한 뒤 새로고침해주세요.");
-        return;
-      }
-      target.innerHTML = '<button type="button" class="secondary" id="firebaseLoginBtn">Google로 로그인</button>';
-      document.getElementById("firebaseLoginBtn").onclick = () => signInWithFirebaseGoogle();
-      const services = initFirebaseServices();
-      services?.auth?.onAuthStateChanged(user => {
-        if (!document.body.classList.contains("auth-locked")) return;
-        if (String(user?.email || "").toLowerCase() === allowedLoginEmail) {
-          handleFirebaseUser(user);
-        }
-      });
+      try {
+        await loadGoogleIdentityLibrary();
+        google.accounts.id.initialize({client_id:defaultGoogleClientId,login_hint:allowedLoginEmail,
+          callback:({credential})=>loginWithGoogleToken(credential)});
+        google.accounts.id.renderButton(target,{type:"standard",theme:"outline",size:"large",locale:"ko"});
+      } catch { setLoginMessage("Google 계정 선택 창을 불러오지 못했습니다. 연결을 확인해주세요."); }
     }
     function restoreLoginSession() {
-      if (location.protocol === "file:") {
-        unlockApp({ email: allowedLoginEmail, name: "로컬 미리보기", localPreview: true, loginAt: new Date().toISOString() });
-        return;
-      }
-      localStorage.removeItem(loginSessionKey);
-      if (!firebaseConfigured() || !window.firebase) {
-        lockApp();
-        return;
-      }
-      const services = initFirebaseServices();
-      services.auth.getRedirectResult().then(result => {
-        const user = result?.user || services.auth.currentUser;
-        if (!user) return;
-        if (handleFirebaseUser(user)) completePendingFirebaseAction();
-        else {
-          services.auth.signOut();
-          localStorage.removeItem(firebasePendingActionKey);
-          lockApp((user.email || "이 계정") + "은 허용된 계정이 아닙니다.");
-        }
-      }).catch(error => {
-        console.warn(error);
-        localStorage.removeItem(firebasePendingActionKey);
-        lockApp("Firebase Google 로그인 복귀 처리 중 오류가 발생했습니다.\n" + (error.message || ""));
-      });
-      services.auth.onAuthStateChanged(user => {
-        if (String(user?.email || "").toLowerCase() === allowedLoginEmail) {
-          handleFirebaseUser(user);
-        } else {
-          localStorage.removeItem(firebasePendingActionKey);
-          lockApp();
-        }
-      });
+      if (location.protocol==="file:") return unlockApp({email:allowedLoginEmail,localPreview:true});
+      let saved;
+      try {saved=JSON.parse(localStorage.getItem(cloudSessionKey)||"null")} catch {}
+      if (!saved?.session || !(saved.expires>Date.now())) return lockApp();
+      cloudRequest("session",null,saved.session).then(profile=>enterCloud({...saved,email:profile.email}))
+        .catch(e=>{if(e.status===401||e.status===403)clearCloudLogin("다시 로그인해주세요.");else lockApp("연결을 확인한 뒤 다시 시도해주세요.");});
     }
-    function logoutReportMate() {
-      localStorage.removeItem(loginSessionKey);
-      try { initFirebaseServices()?.auth?.signOut(); } catch {}
-      try { window.google?.accounts?.id?.disableAutoSelect(); } catch {}
-      lockApp("로그아웃되었습니다.");
+    async function logoutReportMate() {
+      const token=activeCloudUser()?.token;
+      clearCloudLogin();
+      window.google?.accounts?.id?.disableAutoSelect?.();
+      if(token)await cloudRequest("logout",{},token).catch(()=>setLoginMessage("기기 로그아웃 완료 · 서버 연결을 확인해주세요."));
     }
     function uid() {
       if (window.crypto?.randomUUID) return window.crypto.randomUUID();
@@ -7271,8 +7193,9 @@
       rose: { bg: "rgba(234, 162, 189, .34)", fg: "#8b4861", border: "rgba(199, 102, 139, .26)" },
       sage: { bg: "rgba(168, 201, 156, .36)", fg: "#4d7044", border: "rgba(114, 166, 96, .26)" }
     };
-    const appVersion = "1.7.64";
+    const appVersion = "1.7.65";
     const versionHistory = [
+      { version:"1.7.65",date:"2026-12-21",title:"Cloudflare 통합 동기화",changes:["Google 계정으로 Cloudflare 직접 로그인","업무기록·기관·건강·사진을 Cloudflare에서 동기화"] },
       { version: "1.7.64", date: "2026-12-21", title: "캘린더 기기 간 동기화 개선", changes: ["일정과 삭제·복원 이력을 Cloudflare에 건별로 저장", "휴대폰에만 남은 일정은 접속 시 자동으로 합치고 연결 복구 시 재시도"] },
       { version: "1.7.63", date: "2026-12-19", title: "캘린더 속도와 동기화 개선", changes: ["일정 저장과 월 넘김 속도 개선", "Google 일정 동기화 중 다시 누른 요청과 새 삭제 내역 보존"] },
       { version: "1.7.62", date: "2026-12-03", title: "일정에서 통화 내용 보기", changes: ["Android 1.5.63부터 통화에서 등록한 일정의 날짜 상세와 수정 화면에서 통화 요약·받아쓰기 열기", "통화 내용은 등록한 휴대폰에만 보관"] },
@@ -10254,22 +10177,6 @@
         lon: Number(row?.lon)
       })).filter(place => place.name && Number.isFinite(place.lat) && Number.isFinite(place.lon));
     }
-    async function loadTideServiceKey() {
-      if (state.tideServiceKey) return state.tideServiceKey;
-      if (state.tideKeyLoading) return state.tideKeyLoading;
-      state.tideKeyLoading = (async () => {
-        const user = await waitForFirebaseAuthUser();
-        if (!user) throw new Error("LOGIN_REQUIRED");
-        const ref = userTideKeyDoc();
-        if (!ref) throw new Error("LOGIN_REQUIRED");
-        const snapshot = await ref.get({ source: "server" });
-        const key = String(snapshot.data()?.serviceKey || "").trim();
-        if (!key) throw new Error("TIDE_KEY_REQUIRED");
-        state.tideServiceKey = key;
-        return key;
-      })().finally(() => { state.tideKeyLoading = null; });
-      return state.tideKeyLoading;
-    }
     function tideResponseItems(payload = {}) {
       const body = payload?.response?.body || payload?.body || {};
       const source = body?.items?.item ?? body?.items ?? [];
@@ -10303,22 +10210,10 @@
       const key = tideCacheKey(stationCode, date);
       if (state.tideLoading[key]) return state.tideLoading[key];
       state.tideLoading[key] = (async () => {
-        const serviceKey = await loadTideServiceKey();
-        const url = new URL("https://apis.data.go.kr/1192136/surveyTideLevel/GetSurveyTideLevelApiService");
-        let decodedKey = serviceKey;
-        try { decodedKey = decodeURIComponent(serviceKey); } catch {}
-        url.searchParams.set("serviceKey", decodedKey);
-        url.searchParams.set("type", "json");
-        url.searchParams.set("obsCode", stationCode);
-        url.searchParams.set("reqDate", date.replaceAll("-", ""));
-        url.searchParams.set("min", "10");
-        url.searchParams.set("pageNo", "1");
-        url.searchParams.set("numOfRows", "300");
-        const response = await fetch(url, { headers: { accept: "application/json" } });
-        const payload = await response.json().catch(() => ({}));
-        const header = payload?.response?.header || payload?.header || {};
-        const resultCode = String(header.resultCode ?? "00");
-        if (!response.ok || !["00", "0", "200"].includes(resultCode)) throw new Error(header.resultMsg || `TIDE_HTTP_${response.status}`);
+        const payload=await cloudRequest("tide?obsCode="+encodeURIComponent(stationCode)+"&reqDate="+date.replaceAll("-",""));
+        const header=payload?.response?.header||{};
+        const resultCode=String(header.resultCode??"00");
+        if(!["00","0","200"].includes(resultCode))throw Error("TIDE_HTTP_"+resultCode);
         const target = date.replaceAll("-", "");
         const items = tideResponseItems(payload).filter(item => String(item?.obsrvnDt || "").replace(/\D/g, "").startsWith(target));
         const data = {
@@ -12385,9 +12280,20 @@
       return `${Number(year)}-${String(Number(month)).padStart(2, "0")}`;
     }
     function healthMonthDoc(key) {
-      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(key || ""))) return null;
-      const current = userStateDoc();
-      return current ? current.parent.doc(`health-${key}`) : null;
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(key)) return null;
+      const route="health-"+key;
+      let rev=0;
+      return {
+        async get(){
+          const res=await cloudRequest(route);
+          rev=res.rev;
+          return {exists:!!res.data,data:()=>res.data};
+        },
+        async set(data) {
+          try { await cloudRequest(route,{rev,data}); }
+          catch(e) { if(e.status===409)state.healthMonthLoadedAt[key]=0; throw e; }
+        }
+      };
     }
     function normalizeHealthSteps(value, key) {
       const result = {};
@@ -12508,7 +12414,7 @@
             persistCloudHealthMonth(key, merged.steps, merged.exercises, merged.calories);
           }
         } catch (error) {
-          console.warn("Firebase health data could not be loaded", error);
+          console.warn("Cloudflare health data could not be loaded", error);
         }
       } finally {
         state.healthMonthLoading[key] = false;
@@ -12534,14 +12440,14 @@
           steps: mergedSteps,
           exercises: mergedExercises,
           calories: mergedCalories,
-          updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-          updatedBy: state.firebase?.auth?.currentUser?.email || allowedLoginEmail,
+          updatedAt: new Date().toISOString(),
+          updatedBy: activeCloudUser()?.email || allowedLoginEmail,
           schemaVersion: 1
         }, { merge: true });
         cacheHealthMonth(key, mergedSteps, mergedExercises, mergedCalories);
         return true;
       } catch (error) {
-        console.warn("Firebase health data could not be saved", error);
+        console.warn("Cloudflare health data could not be saved", error);
         return false;
       }
     }
@@ -15218,7 +15124,7 @@
     }
     const cloudDataKeys = ["orgs", "schedules", "workLogs", "todoMemos", "memos", "dayNotes", "weeklyReports", "teamDirectory", "vehicle", "adminLogs"];
     function canUseCloudSync() {
-      return firebaseConfigured() && state.firebaseReady && Boolean(state.firebase?.auth?.currentUser) && location.protocol !== "file:" && !document.body.classList.contains("auth-locked");
+      return Boolean(activeCloudUser()) && location.protocol !== "file:" && !document.body.classList.contains("auth-locked");
     }
     function applyCloudValue(key, value) {
       if (key === "orgs" && Array.isArray(value)) state.orgs = mergeOrgLists(state.orgs || [], value);
@@ -15233,31 +15139,14 @@
       if (key === "adminLogs" && Array.isArray(value)) state.adminLogs = mergeAdminLogs(state.adminLogs || [], value);
     }
     function cloudErrorMessage(error) {
-      const message = String(error?.message || error || "");
-      if (location.protocol === "file:") return "클라우드 동기화는 GitHub Pages 같은 HTTPS 주소에서 사용해주세요. 현재 file:// 주소에서는 브라우저 보안 때문에 막힐 수 있습니다.";
-      if (!firebaseConfigured()) return "Firebase 설정이 없습니다. outputs/firebase-config.js 파일에 Firebase 웹 앱 설정을 입력해주세요.";
-      if (!state.firebase?.auth?.currentUser) return "Firebase 로그인 후 클라우드 동기화를 사용할 수 있습니다.";
-      if (message.includes("permission-denied")) return "Firestore 권한이 거부되었습니다. firestore.rules 배포 상태를 확인해주세요.";
-      return "클라우드 동기화 중 오류가 발생했습니다.\n\n세부 오류: " + message;
+      return "Cloudflare 동기화 실패 · "+String(error?.message || error || "");
     }
-    function updateCloudStatus(text = "") {
+    function updateCloudStatus(text="") {
       if (!window.cloudSyncStatus) return;
-      if (text) {
-        cloudSyncStatus.textContent = text;
-        return;
-      }
-      if (!firebaseConfigured()) {
-        cloudSyncStatus.textContent = "Firebase 설정 파일을 입력하면 모바일과 PC 데이터가 자동 동기화됩니다.";
-      } else if (location.protocol === "file:") {
-        cloudSyncStatus.textContent = "로컬 미리보기에서는 클라우드 동기화를 건너뜁니다. GitHub Pages에서 동작합니다.";
-      } else if (!state.firebase?.auth?.currentUser) {
-        cloudSyncStatus.textContent = "로그인 후 Firestore 실시간 동기화가 시작됩니다.";
-      } else {
-        const last = state.settings.cloudLastSync ? new Date(state.settings.cloudLastSync).toLocaleString("ko-KR") : "아직 없음";
-        cloudSyncStatus.textContent = `Firestore 마지막 동기화 ${last} · ${calendarCloud.status || "Cloudflare 일정 동기화 준비 중"}`;
-      }
+      const last=state.settings.cloudLastSync?new Date(state.settings.cloudLastSync).toLocaleString("ko-KR"):"동기화 전";
+      cloudSyncStatus.textContent=text || (!activeCloudUser()?"Google 로그인 후 동기화됩니다.":("Cloudflare · "+last+" · "+(calendarCloud.status||"일정 확인 중")));
     }
-    // Only schedule entries and their deletion markers live in D1. A missing row
+    // Schedules and their deletion markers have their own D1 change stream.
     // never implies deletion: offline phone-only edits must survive the first pull.
     const calendarEndpoint = "https://reportmate-calendar.yudampapa.workers.dev/v1/calendar";
     const calendarCloud = { owner: "", cursor: 0, versions: new Map(), job: null, queued: false, timer: 0, status: "" };
@@ -15272,9 +15161,10 @@
         method: batch ? "POST" : "GET", headers, cache: "no-store", credentials: "omit",
         body: batch ? JSON.stringify(batch) : undefined, signal: AbortSignal.timeout(20000)
       });
+      if (response.status === 401 && user === activeCloudUser()) clearCloudLogin("다시 로그인해주세요.");
       if (!response.ok) throw Error("HTTP " + response.status);
       const data = await response.json();
-      if (state.firebase?.auth?.currentUser?.uid !== user.uid || !canUseCloudSync()) throw Error("계정 변경");
+      if (activeCloudUser() !== user || !canUseCloudSync()) throw Error("계정 변경");
       return data;
     }
     async function exchangeCalendar(user) {
@@ -15338,7 +15228,7 @@
       const sync = calendarCloud;
       if (sync.job) { sync.queued = true; return sync.job; }
       clearTimeout(sync.timer);
-      const user = state.firebase.auth.currentUser;
+      const user = activeCloudUser();
       sync.job = (async () => {
         try {
           do {
@@ -15388,8 +15278,8 @@
         workoutPresets: normalizeWorkoutPresets(state.settings.workoutPresets),
         activeWorkoutPresetId: state.settings.activeWorkoutPresetId,
         workoutIntervals: normalizeWorkoutIntervals(state.settings.workoutIntervals),
-        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-        updatedBy: state.firebase?.auth?.currentUser?.email || allowedLoginEmail,
+        updatedAt: new Date().toISOString(),
+        updatedBy: activeCloudUser()?.email || allowedLoginEmail,
         schemaVersion: 4
       };
     }
@@ -15593,7 +15483,7 @@
       }, delay);
     }
     function schedulePhotoMigration() {
-      const run = () => migrateLocalPhotosToFirebase();
+      const run = () => migrateLocalPhotosToCloudflare();
       if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 2500 });
       else setTimeout(run, 1500);
     }
@@ -15603,7 +15493,7 @@
         clearTimeout(state.cloudReconnectTimer);
         state.cloudReconnectTimer = null;
       }
-      const syncUserId = state.firebase?.auth?.currentUser?.uid || "";
+      const syncUserId = activeCloudUser()?.uid || "";
       if (state.cloudUnsubscribe && state.cloudSyncUserId === syncUserId) {
         schedulePhotoMigration();
         updateCloudStatus();
@@ -15645,7 +15535,7 @@
         if (state.cloudUnsubscribe !== cloudListener) return;
         state.cloudUnsubscribe = null;
         state.cloudHasServerSnapshot = false;
-        updateCloudStatus("Firestore 실시간 동기화 오류: " + (error.message || error));
+        updateCloudStatus("Cloudflare 동기화 오류: " + (error.message || error));
         const errorCode = String(error?.code || "").toLowerCase();
         if (state.settings.cloudPendingScheduleSyncToken && !errorCode.includes("permission-denied")) {
           state.cloudPendingRetryCount = Math.min(6, (state.cloudPendingRetryCount || 0) + 1);
@@ -16341,12 +16231,6 @@
         request.onerror = () => reject(request.error);
       });
     }
-    function cloudPhotoCollection() {
-      const services = initFirebaseServices();
-      const uid = services?.auth?.currentUser?.uid;
-      if (!services || !uid) return null;
-      return services.db.collection("reportmateUsers").doc(uid).collection("state");
-    }
     function cloudPhotoDocId(id) {
       return "photo_" + String(id || uid()).replace(/[^a-zA-Z0-9_-]/g, "_");
     }
@@ -16388,12 +16272,18 @@
       }
       if (state.cloudPhotosPromise) return state.cloudPhotosPromise;
       state.cloudPhotosPromise = (async () => {
-        const collection = cloudPhotoCollection();
-        if (!collection) return state.cloudPhotos || [];
-        const snapshot = await collection.where("kind", "==", "photo").get();
-        state.cloudPhotos = snapshot.docs
-          .map(doc => normalizedPhotoRecord(doc.data(), doc.data()?.photoKind))
-          .filter(photo => photo.id && (photo.dataUrl || photo.downloadUrl || photo.storagePath));
+        const {photos}=await cloudRequest("photos");
+        const existing=new Map((state.cloudPhotos||[]).map(p=>[cloudPhotoDocId(p.id),p]));
+        const loaded=[];
+        for(let i=0;i<photos.length;i+=4){
+          const batch=await Promise.all(photos.slice(i,i+4).map(async ({id})=>{
+            if(existing.has(id))return existing.get(id);
+            const {data}=await cloudRequest(id);
+            return data?normalizedPhotoRecord(data,data.photoKind):null;
+          }));
+          loaded.push(...batch.filter(Boolean));
+        }
+        state.cloudPhotos=loaded;
         state.cloudPhotosLoadedAt = Date.now();
         return state.cloudPhotos;
       })();
@@ -16407,21 +16297,14 @@
       if (!canUseCloudSync()) return false;
       const normalized = normalizedPhotoRecord(photo, photoKind);
       if (!normalized.dataUrl) throw new Error("사진 데이터가 비어 있습니다.");
-      if (normalized.bytes > 360 * 1024) throw new Error("사진 용량을 Firebase 저장 한도까지 줄이지 못했습니다.");
-      const collection = cloudPhotoCollection();
-      if (!collection) return false;
-      await collection.doc(cloudPhotoDocId(normalized.id)).set({
-        ...normalized,
-        cloudUpdatedAt: firebase.firestore.FieldValue.serverTimestamp()
-      });
+      if (normalized.bytes > 360 * 1024) throw new Error("사진 용량을 줄이지 못했습니다.");
+      await cloudRequest(cloudPhotoDocId(normalized.id),{data:normalized});
       updateCloudPhotoCache(normalized);
       return true;
     }
     async function removeCloudPhoto(id) {
       if (!canUseCloudSync()) return false;
-      const collection = cloudPhotoCollection();
-      if (!collection) return false;
-      await collection.doc(cloudPhotoDocId(id)).delete();
+      await cloudRequest(cloudPhotoDocId(id),{remove:true});
       state.cloudPhotos = state.cloudPhotos.filter(photo => photo.id !== id);
       return true;
     }
@@ -16437,9 +16320,9 @@
       let cloudSaved = false;
       let lastError = null;
       try { await saveReportLocal(report); localSaved = true; } catch (error) { lastError = error; console.warn("Local report photo save failed", error); }
-      try { cloudSaved = await saveCloudPhoto(report, "report"); } catch (error) { lastError = error; console.warn("Firebase report photo save failed", error); }
+      try { cloudSaved = await saveCloudPhoto(report, "report"); } catch (error) { lastError = error; console.warn("Cloudflare report photo save failed", error); }
       if (!localSaved && !cloudSaved) throw lastError || new Error("사진을 저장하지 못했습니다.");
-      if (!cloudSaved) throw new Error(`Firebase 사진 백업 실패: ${String(lastError?.message || "로그인 또는 네트워크 상태를 확인해주세요.")}`);
+      if (!cloudSaved) throw new Error(`Cloudflare 사진 백업 실패: ${String(lastError?.message || "로그인 또는 네트워크 상태를 확인해주세요.")}`);
     }
     async function getReports(orgId) {
       let localItems = [];
@@ -16454,7 +16337,7 @@
       } catch (error) { console.warn("Local report photo load failed", error); }
       try {
         cloudItems = (await loadCloudPhotos()).filter(photo => photo.photoKind === "report" && sameOrg(photo));
-      } catch (error) { console.warn("Firebase report photo load failed", error); }
+      } catch (error) { console.warn("Cloudflare report photo load failed", error); }
       return mergePhotos(localItems, cloudItems);
     }
     async function removeReport(id) {
@@ -16468,9 +16351,9 @@
       let cloudSaved = false;
       let lastError = null;
       try { await saveAttachmentLocal(attachment); localSaved = true; } catch (error) { lastError = error; console.warn("Local attachment save failed", error); }
-      try { cloudSaved = await saveCloudPhoto(attachment, "attachment"); } catch (error) { lastError = error; console.warn("Firebase attachment save failed", error); }
+      try { cloudSaved = await saveCloudPhoto(attachment, "attachment"); } catch (error) { lastError = error; console.warn("Cloudflare attachment save failed", error); }
       if (!localSaved && !cloudSaved) throw lastError || new Error("사진을 저장하지 못했습니다.");
-      if (!cloudSaved) throw new Error(`Firebase 사진 백업 실패: ${String(lastError?.message || "로그인 또는 네트워크 상태를 확인해주세요.")}`);
+      if (!cloudSaved) throw new Error(`Cloudflare 사진 백업 실패: ${String(lastError?.message || "로그인 또는 네트워크 상태를 확인해주세요.")}`);
     }
     async function getAttachments(ownerType, ownerId) {
       let localItems = [];
@@ -16478,7 +16361,7 @@
       try { localItems = await getLocalAttachments(ownerType, ownerId); } catch (error) { console.warn("Local attachment load failed", error); }
       try {
         cloudItems = (await loadCloudPhotos()).filter(photo => photo.photoKind === "attachment" && photo.ownerType === ownerType && photo.ownerId === ownerId);
-      } catch (error) { console.warn("Firebase attachment load failed", error); }
+      } catch (error) { console.warn("Cloudflare attachment load failed", error); }
       return mergePhotos(localItems, cloudItems);
     }
     async function getAttachment(id) {
@@ -16489,7 +16372,7 @@
       try {
         return (await loadCloudPhotos()).find(photo => photo.id === id) || null;
       } catch (error) {
-        console.warn("Firebase attachment load failed", error);
+        console.warn("Cloudflare attachment load failed", error);
         return null;
       }
     }
@@ -16507,7 +16390,7 @@
         request.onerror = () => reject(request.error);
       });
     }
-    async function migrateLocalPhotosToFirebase() {
+    async function migrateLocalPhotosToCloudflare() {
       if (!canUseCloudSync() || state.photoMigrationStarted) return;
       state.photoMigrationStarted = true;
       try {
@@ -16553,7 +16436,7 @@
             quality = Math.max(.45, quality - .05);
           }
           if (bytes > 360 * 1024) {
-            reject(new Error("사진을 Firebase 저장 크기로 압축하지 못했습니다."));
+            reject(new Error("사진을 Cloudflare 저장 크기로 압축하지 못했습니다."));
             return;
           }
           resolve({ dataUrl, width: canvas.width, height: canvas.height, bytes });
@@ -16585,7 +16468,7 @@
         try {
           toast("사진을 압축하고 있습니다.");
           const compressed = await compressImage(task.file);
-          toast("Firebase에 사진을 저장하고 있습니다.");
+          toast("Cloudflare에 사진을 저장하고 있습니다.");
           if (task.kind === "report") {
             await saveReport({ id: uid(), ...task.meta, createdAt: new Date().toISOString(), ...compressed });
           } else {
